@@ -2,7 +2,9 @@ package com.ai.assistance.operit.util
 
 object TtsSegmenter {
     const val MAX_SEGMENT_LENGTH = 50
-    const val END_CHARS = "!?;:。！？；：\n"
+    // 英文冒号 ':' 与句点 '.' 依赖后文上下文（如时间 16:18、小数 12.25、URL https://、作用域 ::），
+    // 不能放进无条件断句集合，否则流式逐字追加会把 "16:" / "12." / "https:" 切成碎片轰炸 TTS 引擎。
+    const val END_CHARS = "!?;。！？；：\n"
 
     fun findFirstEndCharIndex(text: CharSequence): Int {
         for (index in 0 until text.length) {
@@ -48,12 +50,32 @@ object TtsSegmenter {
             return true
         }
 
-        if (current != '.') {
-            return false
+        if (current == '.') {
+            // 流式缓冲末尾（next == null）尚无法判断下一字符是否为数字、省略号或域名/文件名后缀，
+            // 必须等待下一字符到达再判定；文本/流结束时由调用方尾部冲刷输出。
+            val next = text.getOrNull(index + 1) ?: return false
+            if (next.isDigit() || next == '.') {
+                return false
+            }
+            val previous = text.getOrNull(index - 1)
+            if (previous != null && previous.isAsciiIdentifierPart() && next.isAsciiIdentifierPart()) {
+                return false
+            }
+            return true
         }
 
-        val next = text.getOrNull(index + 1)
-        return next == null || (!next.isDigit() && next != '.')
+        if (current == ':') {
+            // 流式缓冲末尾同样等待下一字符，防止把 "16:18"、"127.0.0.1:7890"、"https://"、"::" 提前切碎。
+            val next = text.getOrNull(index + 1) ?: return false
+            val previous = text.getOrNull(index - 1)
+            return !next.isDigit() && next != '/' && next != ':' && previous != ':'
+        }
+
+        return false
+    }
+
+    private fun Char.isAsciiIdentifierPart(): Boolean {
+        return this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9' || this == '_'
     }
 
     private fun isTrailingEndingChar(text: CharSequence, index: Int): Boolean {

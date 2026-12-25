@@ -134,7 +134,8 @@ class ChatViewModel(private val context: Context) : ViewModel() {
     // 添加语音服务
     private var voiceService: VoiceService? = null
     private var voiceStateCollectionJob: Job? = null
-    private var speechPlaybackJob: Job? = null
+    // 使用串行队列替代单个 speechPlaybackJob，防止流式 interrupt=false 并发乱序及取消漏掉前序任务
+    private val speechPlaybackQueue = SpeechPlaybackQueue(viewModelScope)
     private var speechControlsHideJob: Job? = null
     private val speechServiceProfiles = SpeechServiceProfilesPreferences(context)
     private val activePromptManager = ActivePromptManager.getInstance(context)
@@ -2931,6 +2932,8 @@ class ChatViewModel(private val context: Context) : ViewModel() {
     }
 
     private suspend fun recreateVoiceService(): Boolean {
+        // 切换档案重置引擎前先取消全部排队中的朗读任务，避免旧协程继续向已关闭的实例提交
+        speechPlaybackQueue.cancelAllAndJoin()
         voiceService?.stop()
         voiceStateCollectionJob?.cancel()
         VoiceServiceFactory.resetInstance()
@@ -3018,11 +3021,14 @@ class ChatViewModel(private val context: Context) : ViewModel() {
     }
 
     fun speakMessage(message: String, interrupt: Boolean) {
-        if (interrupt) {
-            speechPlaybackJob?.cancel()
-            logSpeechState("cancelPlaybackJob", "reason=newInterruptingSpeak")
-        }
-        speechPlaybackJob = viewModelScope.launch {
+        // 必须通过 speechPlaybackQueue 串行排队，不能在 interrupt=false 时并发 launch，
+        // 否则流式分段会在底层 TTS 锁上乱序提交，且迟到的首句 QUEUE_FLUSH 会掐断抢先进入的第二句。
+        speechPlaybackQueue.enqueue(
+            interrupt = interrupt,
+            onInterruptCancelled = {
+                logSpeechState("cancelPlaybackJob", "reason=newInterruptingSpeak")
+            }
+        ) {
             try {
                 cancelSpeechControlsHide("newSpeak")
                 val currentVoiceService = ensureActiveVoiceService()
@@ -3037,7 +3043,7 @@ class ChatViewModel(private val context: Context) : ViewModel() {
                     logSpeechState("speakMessage.abort", "reason=noVoiceService")
                     uiStateDelegate.showToast(context.getString(R.string.chat_voice_service_init_failed))
                     AppLogger.e(TAG, "语音服务不可用")
-                    return@launch
+                    return@enqueue
                 }
 
                 val cleanerRegexs = speechServiceProfiles.getCurrentTtsProfile().cleanerRegexs
@@ -3052,7 +3058,7 @@ class ChatViewModel(private val context: Context) : ViewModel() {
                     AppLogger.d(TAG, "朗读内容为空，跳过请求")
                     _isSpeechSessionActive.value = false
                     logSpeechState("speakMessage.abort", "reason=blankAfterClean")
-                    return@launch
+                    return@enqueue
                 }
 
                 val segments = TtsSegmenter.split(cleanMessage)
@@ -3103,8 +3109,8 @@ class ChatViewModel(private val context: Context) : ViewModel() {
             try {
                 logSpeechState("stopSpeaking.request")
                 cancelSpeechControlsHide("stopSpeaking")
-                speechPlaybackJob?.cancel()
-                speechPlaybackJob = null
+                // 必须取消并等待全部排队中的朗读任务退出后再调 stop()，否则在途协程可能晚于 stop() 再次提交
+                speechPlaybackQueue.cancelAllAndJoin()
                 ensureActiveVoiceService()?.stop()
                 _isSpeechPaused.value = false
                 _isSpeechSessionActive.value = false
@@ -3121,8 +3127,7 @@ class ChatViewModel(private val context: Context) : ViewModel() {
             try {
                 logSpeechState("pauseSpeaking.request")
                 cancelSpeechControlsHide("pauseSpeaking")
-                speechPlaybackJob?.cancel()
-                speechPlaybackJob = null
+                speechPlaybackQueue.cancelAllAndJoin()
                 logSpeechState("pauseSpeaking.cancelPlaybackJob")
                 val success = ensureActiveVoiceService()?.pause() == true
                 if (success) {
